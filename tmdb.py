@@ -1120,6 +1120,48 @@ async def _get_art(client: httpx.AsyncClient, url: str, **kwargs) -> bytes:
     raise BlankArtError(url)
 
 
+def tmdb_original_art_url(path: str | None) -> str | None:
+    """Return TMDB's original-size image URL for a TMDB image path only."""
+    if not path or not path.startswith("/") or path.startswith("//"):
+        return None
+    return f"https://image.tmdb.org/t/p/original{path}"
+
+
+async def fetch_original_art_bytes(client: httpx.AsyncClient, path: str, max_width: int | None = None) -> bytes:
+    """Fetch original artwork, optionally downscaling to a maximum width."""
+    cache_key = "original_" + hashlib.sha256((path + "|" + str(max_width or "original")).encode()).hexdigest()
+    cached = await asyncio.to_thread(get_cached_tmdb_poster, cache_key)
+    if cached is not None:
+        return cached
+
+    if path.startswith("custom:"):
+        from art_overrides import custom_art_bytes
+        content = await asyncio.to_thread(custom_art_bytes, path)
+        if content is None:
+            raise FileNotFoundError(f"custom art {path} is missing")
+    elif is_absolute_art(path):
+        content = await _get_art(client, path, follow_redirects=True)
+    else:
+        url = tmdb_original_art_url(path)
+        if url is None:
+            raise ValueError(f"Unsupported artwork path: {path}")
+        content = await _get_art(client, url)
+
+    if max_width:
+        with Image.open(io.BytesIO(content)) as source:
+            if source.width > max_width:
+                image = source.copy()
+                image.thumbnail((max_width, max(1, round(max_width * image.height / image.width))), Image.Resampling.LANCZOS)
+                output = io.BytesIO()
+                image_format = source.format or "JPEG"
+                save_kwargs = {"quality": 95} if image_format.upper() in ("JPEG", "WEBP") else {}
+                image.save(output, format=image_format, **save_kwargs)
+                content = output.getvalue()
+
+    await asyncio.to_thread(set_cached_tmdb_poster, cache_key, content)
+    return content
+
+
 async def fetch_poster_image(
     client: httpx.AsyncClient,
     tmdb_id: str,
